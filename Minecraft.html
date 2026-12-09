@@ -1,0 +1,1349 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>MYCRAFT — Mobile</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000;
+    font-family: 'Courier New', monospace; touch-action: none;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  #game { display: block; width: 100%; height: 100%; touch-action: none;
+    image-rendering: pixelated; image-rendering: crisp-edges; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+'use strict';
+
+// ============================ CONTENT ============================
+const AIR = 0, GRASS = 1, DIRT = 2, STONE = 3, LOG = 4, LEAVES = 5, WATER = 6,
+      SAND = 7, CRAFTING_TABLE = 8, PLANKS = 9;
+const ITEM_STICK = 100, ITEM_WOOD_PICKAXE = 101, ITEM_WOOD_AXE = 102,
+      ITEM_WOOD_SHOVEL = 103, ITEM_WOOD_SWORD = 104;
+
+const BLOCK_NAMES = {
+  [AIR]:'Воздух', [GRASS]:'Трава', [DIRT]:'Земля', [STONE]:'Камень',
+  [LOG]:'Бревно', [LEAVES]:'Листва', [WATER]:'Вода', [SAND]:'Песок',
+  [CRAFTING_TABLE]:'Верстак', [PLANKS]:'Доски'
+};
+const ITEM_NAMES = {
+  [ITEM_STICK]:'Палка', [ITEM_WOOD_PICKAXE]:'Деревянная кирка',
+  [ITEM_WOOD_AXE]:'Деревянный топор', [ITEM_WOOD_SHOVEL]:'Деревянная лопата',
+  [ITEM_WOOD_SWORD]:'Деревянный меч'
+};
+const SOLID = new Set([GRASS, DIRT, STONE, LOG, LEAVES, SAND, CRAFTING_TABLE, PLANKS]);
+const BLOCK_COLORS = {
+  [GRASS]:[95,159,53], [DIRT]:[134,96,67], [STONE]:[128,128,128],
+  [LOG]:[110,80,50], [LEAVES]:[60,130,50], [WATER]:[50,100,200],
+  [SAND]:[220,200,130], [CRAFTING_TABLE]:[160,120,80], [PLANKS]:[180,140,90]
+};
+const BREAK_TIMES = {
+  [GRASS]:1.0, [DIRT]:1.0, [STONE]:4.0, [LOG]:2.5, [LEAVES]:0.25,
+  [SAND]:0.5, [CRAFTING_TABLE]:2.0, [PLANKS]:1.5
+};
+const DROPS = {
+  [GRASS]:DIRT, [DIRT]:DIRT, [STONE]:STONE, [LOG]:LOG, [LEAVES]:null,
+  [SAND]:SAND, [CRAFTING_TABLE]:CRAFTING_TABLE, [PLANKS]:PLANKS
+};
+function breakTimeFor(block, tool) {
+  let base = BREAK_TIMES[block] ?? 1.0;
+  if (block === STONE && tool === ITEM_WOOD_PICKAXE) return base / 4;
+  if ((block === LOG || block === CRAFTING_TABLE || block === PLANKS) && tool === ITEM_WOOD_AXE) return base / 4;
+  if ((block === GRASS || block === DIRT || block === SAND) && tool === ITEM_WOOD_SHOVEL) return base / 4;
+  if (block === LEAVES && tool === ITEM_WOOD_SWORD) return base / 4;
+  return base;
+}
+function maxStack(item) {
+  return (item === ITEM_WOOD_PICKAXE || item === ITEM_WOOD_AXE ||
+          item === ITEM_WOOD_SHOVEL || item === ITEM_WOOD_SWORD) ? 1 : 64;
+}
+
+// ============================ RECIPES ============================
+const RECIPES = [
+  { pattern:[[LOG]], result:PLANKS, count:4 },
+  { pattern:[[PLANKS],[PLANKS]], result:ITEM_STICK, count:4 },
+  { pattern:[[PLANKS,PLANKS],[PLANKS,PLANKS]], result:CRAFTING_TABLE, count:1 },
+  { pattern:[[PLANKS,PLANKS,PLANKS],[null,ITEM_STICK,null],[null,ITEM_STICK,null]], result:ITEM_WOOD_PICKAXE, count:1 },
+  { pattern:[[PLANKS,PLANKS,null],[PLANKS,ITEM_STICK,null],[null,ITEM_STICK,null]], result:ITEM_WOOD_AXE, count:1 },
+  { pattern:[[null,PLANKS,null],[null,ITEM_STICK,null],[null,ITEM_STICK,null]], result:ITEM_WOOD_SHOVEL, count:1 },
+  { pattern:[[null,PLANKS,null],[null,PLANKS,null],[null,ITEM_STICK,null]], result:ITEM_WOOD_SWORD, count:1 }
+];
+function normalizePattern(grid) {
+  const rows = grid.length, cols = grid[0].length;
+  let minR = rows, maxR = -1, minC = cols, maxC = -1;
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+    if (grid[r][c] !== null) {
+      if (r < minR) minR = r; if (r > maxR) maxR = r;
+      if (c < minC) minC = c; if (c > maxC) maxC = c;
+    }
+  }
+  if (maxR < 0) return [];
+  const out = [];
+  for (let r = minR; r <= maxR; r++) {
+    const row = [];
+    for (let c = minC; c <= maxC; c++) row.push(grid[r][c]);
+    out.push(row);
+  }
+  return out;
+}
+function matchRecipe(grid) {
+  const norm = normalizePattern(grid);
+  if (!norm.length) return null;
+  for (const rec of RECIPES) {
+    const rn = normalizePattern(rec.pattern);
+    if (rn.length !== norm.length || rn[0].length !== norm[0].length) continue;
+    let ok = true;
+    for (let r = 0; r < rn.length && ok; r++)
+      for (let c = 0; c < rn[0].length; c++)
+        if (rn[r][c] !== norm[r][c]) { ok = false; break; }
+    if (ok) return { result: rec.result, count: rec.count };
+  }
+  return null;
+}
+
+// ============================ WORLD ============================
+const SEA_LEVEL = 28, SIZE_X = 80, SIZE_Y = 80, SIZE_Z = 80;
+
+class World {
+  constructor(seed) {
+    this.seed = seed || 0;
+    this.size_x = SIZE_X; this.size_y = SIZE_Y; this.size_z = SIZE_Z;
+    this.blocks = null;
+    this._solid = null;
+    this._generate();
+    this._rebuildAll();
+  }
+  _generate() {
+    let s = (this.seed >>> 0) || 1;
+    const rng = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+    const p = [rng()*6.283, rng()*6.283, rng()*6.283, rng()*6.283];
+    const heights = [];
+    for (let x = 0; x < this.size_x; x++) {
+      heights[x] = [];
+      for (let z = 0; z < this.size_z; z++) {
+        let h = Math.floor(28 + 8*Math.sin(x*0.12+p[0])*Math.cos(z*0.14+p[1])
+                  + 4*Math.sin(x*0.28+p[2])*Math.cos(z*0.31+p[3])
+                  + (Math.floor(rng()*3) - 1));
+        heights[x][z] = Math.max(8, Math.min(this.size_y - 12, h));
+      }
+    }
+    this.blocks = [];
+    for (let x = 0; x < this.size_x; x++) {
+      this.blocks[x] = [];
+      for (let y = 0; y < this.size_y; y++) this.blocks[x][y] = new Uint8Array(this.size_z);
+    }
+    for (let x = 0; x < this.size_x; x++) {
+      for (let z = 0; z < this.size_z; z++) {
+        const h = heights[x][z];
+        for (let y = 0; y < Math.max(0, h-4); y++) this.blocks[x][y][z] = STONE;
+        for (let y = Math.max(0, h-4); y < h; y++) this.blocks[x][y][z] = DIRT;
+        this.blocks[x][h][z] = (h < SEA_LEVEL + 1) ? SAND : GRASS;
+        if (h < SEA_LEVEL) for (let y = h+1; y <= SEA_LEVEL; y++) this.blocks[x][y][z] = WATER;
+      }
+    }
+    const placed = new Set();
+    let attempts = 0;
+    while (placed.size < 25 && attempts < 200) {
+      attempts++;
+      const tx = 3 + Math.floor(rng() * (this.size_x - 6));
+      const tz = 3 + Math.floor(rng() * (this.size_z - 6));
+      const key = tx + ',' + tz;
+      if (placed.has(key)) continue;
+      const th = heights[tx][tz];
+      if (this.blocks[tx][th][tz] !== GRASS) continue;
+      let ok = true;
+      for (let dx = -1; dx <= 1 && ok; dx++)
+        for (let dz = -1; dz <= 1; dz++)
+          if (Math.abs(heights[tx+dx][tz+dz] - th) > 1) { ok = false; break; }
+      if (!ok) continue;
+      const trunkH = 4 + Math.floor(rng() * 3);
+      for (let ty = th+1; ty < Math.min(this.size_y, th+1+trunkH); ty++)
+        this.blocks[tx][ty][tz] = LOG;
+      const top = th + trunkH;
+      for (let dx = -2; dx <= 2; dx++)
+        for (let dz = -2; dz <= 2; dz++)
+          for (let dy = -2; dy < 2; dy++) {
+            if (dx === 0 && dz === 0 && dy < 1) continue;
+            if (Math.abs(dx) === 2 && Math.abs(dz) === 2) continue;
+            const lx = tx+dx, ly = top+dy, lz = tz+dz;
+            if (lx >= 0 && lx < this.size_x && ly >= 0 && ly < this.size_y && lz >= 0 && lz < this.size_z)
+              if (this.blocks[lx][ly][lz] === AIR) this.blocks[lx][ly][lz] = LEAVES;
+          }
+      placed.add(key);
+    }
+  }
+  getBlock(x, y, z) {
+    if (x >= 0 && x < this.size_x && y >= 0 && y < this.size_y && z >= 0 && z < this.size_z)
+      return this.blocks[x][y][z];
+    return AIR;
+  }
+  setBlock(x, y, z, b) {
+    if (x >= 0 && x < this.size_x && y >= 0 && y < this.size_y && z >= 0 && z < this.size_z) {
+      this.blocks[x][y][z] = b;
+      this._rebuildColumn(x, z);
+    }
+  }
+  _rebuildAll() {
+    this._solid = [];
+    for (let x = 0; x < this.size_x; x++) {
+      this._solid[x] = [];
+      for (let z = 0; z < this.size_z; z++) this._rebuildColumn(x, z);
+    }
+  }
+  _rebuildColumn(x, z) {
+    const col = [];
+    for (let y = 0; y < this.size_y; y++) {
+      const b = this.blocks[x][y][z];
+      if (SOLID.has(b) || b === WATER) col.push([y, b]);
+    }
+    this._solid[x][z] = col;
+  }
+  solidColumn(x, z) {
+    if (x >= 0 && x < this.size_x && z >= 0 && z < this.size_z) return this._solid[x][z];
+    return [];
+  }
+  surfaceHeight(x, z) {
+    const col = this.solidColumn(x, z);
+    for (let i = col.length - 1; i >= 0; i--) if (SOLID.has(col[i][1])) return col[i][0];
+    return 0;
+  }
+}
+
+// ============================ PLAYER ============================
+class Player {
+  constructor() {
+    this.pos = [40.5, 50, 40.5];
+    this.vel = [0, 0, 0];
+    this.yaw = 0; this.pitch = 0;
+    this.width = 0.6; this.height = 1.8; this.eyeHeight = 1.62;
+    this.onGround = false;
+    this.is_walking = false;
+    this.walk_time = 0;
+  }
+  get eye_y() { return this.pos[1] + this.eyeHeight; }
+  forward() {
+    const cp = Math.cos(this.pitch), sp = Math.sin(this.pitch);
+    return [Math.sin(this.yaw)*cp, sp, Math.cos(this.yaw)*cp];
+  }
+  _collides(world) {
+    const minX = this.pos[0]-this.width/2, maxX = this.pos[0]+this.width/2;
+    const minY = this.pos[1], maxY = this.pos[1]+this.height;
+    const minZ = this.pos[2]-this.width/2, maxZ = this.pos[2]+this.width/2;
+    const x0 = Math.floor(minX), x1 = Math.floor(maxX-0.0001);
+    const y0 = Math.floor(minY), y1 = Math.floor(maxY-0.0001);
+    const z0 = Math.floor(minZ), z1 = Math.floor(maxZ-0.0001);
+    for (let x = x0; x <= x1; x++)
+      for (let y = y0; y <= y1; y++)
+        for (let z = z0; z <= z1; z++)
+          if (SOLID.has(world.getBlock(x, y, z))) return true;
+    return false;
+  }
+  _moveAxis(axis, delta, world) {
+    if (delta === 0) return;
+    const old = this.pos[axis];
+    this.pos[axis] += delta;
+    if (this._collides(world)) {
+      this.pos[axis] = old;
+      if (axis === 1 && delta < 0) this.onGround = true;
+      this.vel[axis] = 0;
+    }
+  }
+  update(dt, world, input) {
+    // Horizontal input
+    let ix = 0, iz = 0;
+    if (keys.w) iz += 1; if (keys.s) iz -= 1;
+    if (keys.d) ix += 1; if (keys.a) ix -= 1;
+    ix += input.moveX; iz += input.moveZ;
+    const len = Math.hypot(ix, iz);
+    if (len > 1) { ix /= len; iz /= len; }
+
+    this.is_walking = len > 0.1;
+    if (this.is_walking) this.walk_time += dt * 8;
+
+    const sy = Math.sin(this.yaw), cy = Math.cos(this.yaw);
+    const SPEED = 4.5;
+    this.vel[0] = (sy*iz + cy*ix) * SPEED;
+    this.vel[2] = (cy*iz - sy*ix) * SPEED;
+
+    // Jump
+    if (input.jump && this.onGround) {
+      this.vel[1] = 8.5;
+      this.onGround = false;
+    }
+
+    // Gravity
+    this.vel[1] -= 28 * dt;
+    if (this.vel[1] < -40) this.vel[1] = -40;
+
+    // Move
+    this._moveAxis(1, this.vel[1] * dt, world);
+    this._moveAxis(0, this.vel[0] * dt, world);
+    this._moveAxis(2, this.vel[2] * dt, world);
+
+    // Ground probe
+    if (!this.onGround) {
+      const minX = this.pos[0]-this.width/2+0.01, maxX = this.pos[0]+this.width/2-0.01;
+      const minZ = this.pos[2]-this.width/2+0.01, maxZ = this.pos[2]+this.width/2-0.01;
+      const y = Math.floor(this.pos[1] - 0.08);
+      outer: for (let x = Math.floor(minX); x <= Math.floor(maxX); x++)
+        for (let z = Math.floor(minZ); z <= Math.floor(maxZ); z++)
+          if (SOLID.has(world.getBlock(x, y, z))) { this.onGround = true; break outer; }
+    }
+
+    // Bounds
+    this.pos[0] = Math.max(1.0, Math.min(world.size_x - 1.0, this.pos[0]));
+    this.pos[2] = Math.max(1.0, Math.min(world.size_z - 1.0, this.pos[2]));
+  }
+  _playerBlocks(bp) {
+    const [bx, by, bz] = bp;
+    const hw = this.width / 2;
+    return (this.pos[0]+hw > bx && this.pos[0]-hw < bx+1 &&
+            this.pos[1]+this.height > by && this.pos[1] < by+1 &&
+            this.pos[2]+hw > bz && this.pos[2]-hw < bz+1);
+  }
+}
+
+// ============================ INVENTORY ============================
+class Inventory {
+  constructor() { this.slots = new Array(36).fill(null); this.selected = 0; }
+  add(item, count = 1) {
+    const ms = maxStack(item);
+    if (ms > 1) {
+      for (let i = 0; i < 36; i++) {
+        const s = this.slots[i];
+        if (s && s.item === item) {
+          const space = ms - s.count;
+          if (space > 0) {
+            const take = Math.min(count, space);
+            s.count += take; count -= take;
+            if (count <= 0) return true;
+          }
+        }
+      }
+    }
+    for (let i = 0; i < 36; i++) {
+      if (this.slots[i] === null) {
+        this.slots[i] = { item, count };
+        return true;
+      }
+    }
+    return false;
+  }
+  remove(item, count = 1) {
+    for (let i = 0; i < 36; i++) {
+      const s = this.slots[i];
+      if (s && s.item === item) {
+        const take = Math.min(count, s.count);
+        s.count -= take; count -= take;
+        if (s.count <= 0) this.slots[i] = null;
+        if (count <= 0) return true;
+      }
+    }
+    return false;
+  }
+  selectedItem() {
+    const s = this.slots[this.selected];
+    return s ? s.item : null;
+  }
+}
+
+// ============================ RAYCAST PICK ============================
+function pickBlock(eye, dir, world, maxDist) {
+  const [ox, oy, oz] = eye, [dx, dy, dz] = dir;
+  let mapX = Math.floor(ox), mapY = Math.floor(oy), mapZ = Math.floor(oz);
+  const stepX = dx >= 0 ? 1 : -1, stepY = dy >= 0 ? 1 : -1, stepZ = dz >= 0 ? 1 : -1;
+  const INF = 1e30;
+  const tdx = dx !== 0 ? Math.abs(1/dx) : INF;
+  const tdy = dy !== 0 ? Math.abs(1/dy) : INF;
+  const tdz = dz !== 0 ? Math.abs(1/dz) : INF;
+  let tmx = dx !== 0 ? ((dx >= 0 ? (mapX+1-ox) : (ox-mapX)) * tdx) : INF;
+  let tmy = dy !== 0 ? ((dy >= 0 ? (mapY+1-oy) : (oy-mapY)) * tdy) : INF;
+  let tmz = dz !== 0 ? ((dz >= 0 ? (mapZ+1-oz) : (oz-mapZ)) * tdz) : INF;
+  let side = 0;
+  for (let i = 0; i < 80; i++) {
+    const block = world.getBlock(mapX, mapY, mapZ);
+    if (SOLID.has(block)) {
+      let adj;
+      if (side === 0) adj = [mapX-stepX, mapY, mapZ];
+      else if (side === 1) adj = [mapX, mapY-stepY, mapZ];
+      else adj = [mapX, mapY, mapZ-stepZ];
+      return { blockPos: [mapX, mapY, mapZ], adjacent: adj, block };
+    }
+    if (tmx < tmy && tmx < tmz) {
+      if (tmx > maxDist) return null;
+      mapX += stepX; tmx += tdx; side = 0;
+    } else if (tmy < tmz) {
+      if (tmy > maxDist) return null;
+      mapY += stepY; tmy += tdy; side = 1;
+    } else {
+      if (tmz > maxDist) return null;
+      mapZ += stepZ; tmz += tdz; side = 2;
+    }
+  }
+  return null;
+}
+
+// ============================ CANVAS SETUP ============================
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const RW = 256, RH = 144;
+const worldCanvas = document.createElement('canvas');
+worldCanvas.width = RW; worldCanvas.height = RH;
+const wctx = worldCanvas.getContext('2d');
+wctx.imageSmoothingEnabled = false;
+
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.floor(W * DPR);
+  canvas.height = Math.floor(H * DPR);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  computeLayout();
+}
+window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', () => setTimeout(resize, 100));
+
+// ============================ GAME STATE ============================
+const world = new World((Date.now() & 0xFFFFFFFF) || 1);
+const player = new Player();
+{
+  const sx = 40, sz = 40;
+  player.pos = [sx + 0.5, world.surfaceHeight(sx, sz) + 2.0, sz + 0.5];
+}
+const inv = new Inventory();
+inv.add(ITEM_WOOD_PICKAXE, 1);
+inv.add(ITEM_WOOD_AXE, 1);
+inv.add(ITEM_WOOD_SHOVEL, 1);
+inv.add(CRAFTING_TABLE, 1);
+inv.add(PLANKS, 8);
+
+const keys = { w:false, a:false, s:false, d:false };
+const input = { moveX: 0, moveZ: 0, jump: false };
+
+let breaking = null;
+let breakProgress = 0;
+let placeCd = 0;
+let targetBlock = null;
+
+let inventoryOpen = false;
+let craftGrid = [new Array(3).fill(null), new Array(3).fill(null), new Array(3).fill(null)];
+let craftResult = null;
+let heldItem = null;
+let pointerX = 0, pointerY = 0;
+let invLayout = null;
+let invCloseBtn = null;
+
+// ============================ LAYOUT ============================
+let layout = {};
+function computeLayout() {
+  const portrait = H > W;
+  const joyR = Math.min(60, Math.max(40, W * 0.11));
+  layout.joyR = joyR;
+  layout.joyCX = joyR + 18;
+  layout.joyCY = H - joyR - 18;
+
+  const slotSize = Math.min(38, Math.floor((W - 20) / 9));
+  const hgap = 2;
+  const hWidth = slotSize * 9 + hgap * 8;
+  const hotbarY = portrait ? (H - 260) : (H - slotSize - 55);
+  layout.hotbar = {
+    x: (W - hWidth) / 2, y: hotbarY,
+    slotSize, gap: hgap, count: 9
+  };
+
+  const rightX = W - 55;
+  const bottomY = H - 60;
+  layout.btnJump  = { x: rightX, y: bottomY, r: 38, label: '⤒', action: 'jump' };
+  layout.btnMine  = { x: W - 150, y: bottomY, r: 32, label: '⛏', action: 'mine' };
+  layout.btnPlace = { x: W - 150, y: H - 145, r: 32, label: '⊞', action: 'place' };
+  layout.btnInv   = { x: W - 36, y: 36, r: 24, label: '☰', action: 'inv' };
+}
+
+// ============================ POINTER INPUT ============================
+const pointers = new Map(); // id -> {type, ...}
+
+function pointInCircle(px, py, cx, cy, r) {
+  const dx = px - cx, dy = py - cy;
+  return dx*dx + dy*dy <= r*r;
+}
+
+function findButtonAt(x, y) {
+  for (const k of ['jump','mine','place','inv']) {
+    const b = layout['btn' + k[0].toUpperCase() + k.slice(1)];
+    if (b && pointInCircle(x, y, b.x, b.y, b.r)) return b;
+  }
+  return null;
+}
+
+function hotbarSlotAt(x, y) {
+  const hb = layout.hotbar;
+  const totalH = hb.slotSize;
+  if (y < hb.y || y > hb.y + totalH) return -1;
+  for (let i = 0; i < 9; i++) {
+    const sx = hb.x + i * (hb.slotSize + hb.gap);
+    if (x >= sx && x <= sx + hb.slotSize) return i;
+  }
+  return -1;
+}
+
+function onPointerDown(e) {
+  e.preventDefault();
+  canvas.setPointerCapture(e.pointerId);
+  const x = e.clientX, y = e.clientY;
+  pointerX = x; pointerY = y;
+
+  if (inventoryOpen) {
+    // Close button?
+    if (invCloseBtn && pointInCircle(x, y, invCloseBtn.x, invCloseBtn.y, invCloseBtn.r + 6)) {
+      closeInventory();
+      return;
+    }
+    // UI tap
+    handleInventoryTap(x, y);
+    pointers.set(e.pointerId, { type: 'ui' });
+    return;
+  }
+
+  // Joystick?
+  if (pointInCircle(x, y, layout.joyCX, layout.joyCY, layout.joyR * 1.3)) {
+    pointers.set(e.pointerId, { type: 'joystick' });
+    updateJoystick(x, y);
+    return;
+  }
+  // Button?
+  const btn = findButtonAt(x, y);
+  if (btn) {
+    if (btn.action === 'inv') { openInventory(); return; }
+    if (btn.action === 'jump') { input.jump = true; }
+    if (btn.action === 'mine') { mineActive = true; }
+    if (btn.action === 'place') { placeActive = true; }
+    pointers.set(e.pointerId, { type: 'button', action: btn.action });
+    return;
+  }
+  // Hotbar?
+  const hi = hotbarSlotAt(x, y);
+  if (hi >= 0) {
+    inv.selected = hi;
+    pointers.set(e.pointerId, { type: 'hotbar' });
+    return;
+  }
+  // Look
+  pointers.set(e.pointerId, { type: 'look', lastX: x, lastY: y });
+}
+
+function onPointerMove(e) {
+  if (!pointers.has(e.pointerId)) {
+    // Still update pointer pos for held item drawing
+    pointerX = e.clientX; pointerY = e.clientY;
+    return;
+  }
+  e.preventDefault();
+  const x = e.clientX, y = e.clientY;
+  pointerX = x; pointerY = y;
+  const p = pointers.get(e.pointerId);
+
+  if (p.type === 'joystick') {
+    updateJoystick(x, y);
+  } else if (p.type === 'look') {
+    const dx = x - p.lastX, dy = y - p.lastY;
+    p.lastX = x; p.lastY = y;
+    const sens = 0.008;
+    player.yaw -= dx * sens;
+    player.pitch -= dy * sens;
+    player.pitch = Math.max(-1.5, Math.min(1.5, player.pitch));
+  } else if (p.type === 'ui') {
+    // live update held item position (already via pointerX/Y)
+  }
+}
+
+function onPointerUp(e) {
+  if (!pointers.has(e.pointerId)) return;
+  e.preventDefault();
+  const p = pointers.get(e.pointerId);
+  pointers.delete(e.pointerId);
+
+  if (p.type === 'joystick') {
+    input.moveX = 0; input.moveZ = 0;
+  } else if (p.type === 'button') {
+    if (p.action === 'jump') input.jump = false;
+    if (p.action === 'mine') mineActive = false;
+    if (p.action === 'place') placeActive = false;
+  }
+}
+
+let mineActive = false, placeActive = false;
+
+function updateJoystick(x, y) {
+  const dx = x - layout.joyCX, dy = y - layout.joyCY;
+  const maxR = layout.joyR;
+  const len = Math.hypot(dx, dy);
+  let nx = dx / maxR, ny = dy / maxR;
+  if (len > maxR) { nx = dx / len; ny = dy / len; }
+  const dead = 0.12;
+  if (Math.hypot(nx, ny) < dead) { input.moveX = 0; input.moveZ = 0; }
+  else {
+    input.moveX = Math.max(-1, Math.min(1, nx));
+    input.moveZ = Math.max(-1, Math.min(1, -ny)); // screen up = forward
+  }
+  layout.joyKnobX = layout.joyCX + Math.max(-maxR, Math.min(maxR, dx));
+  layout.joyKnobY = layout.joyCY + Math.max(-maxR, Math.min(maxR, dy));
+}
+
+canvas.addEventListener('pointerdown', onPointerDown, { passive: false });
+canvas.addEventListener('pointermove', onPointerMove, { passive: false });
+canvas.addEventListener('pointerup', onPointerUp, { passive: false });
+canvas.addEventListener('pointercancel', onPointerUp, { passive: false });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+// Keyboard (desktop)
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === 'w' || k === 'ц') keys.w = true;
+  if (k === 'a' || k === 'ф') keys.a = true;
+  if (k === 's' || k === 'ы') keys.s = true;
+  if (k === 'd' || k === 'в') keys.d = true;
+  if (e.code === 'Space') { input.jump = true; e.preventDefault(); }
+  if (k >= '1' && k <= '9') inv.selected = parseInt(k) - 1;
+  if (k === 'e' || k === 'у') { if (inventoryOpen) closeInventory(); else openInventory(); }
+  if (k === 'escape' && inventoryOpen) closeInventory();
+});
+window.addEventListener('keyup', e => {
+  const k = e.key.toLowerCase();
+  if (k === 'w' || k === 'ц') keys.w = false;
+  if (k === 'a' || k === 'ф') keys.a = false;
+  if (k === 's' || k === 'ы') keys.s = false;
+  if (k === 'd' || k === 'в') keys.d = false;
+  if (e.code === 'Space') input.jump = false;
+});
+
+// ============================ INVENTORY UI LOGIC ============================
+const INV_PANEL_W = 560, INV_PANEL_H = 340;
+const INV_SLOT = 30;
+
+function openInventory() {
+  inventoryOpen = true;
+  pointers.clear();
+  mineActive = placeActive = false;
+  input.moveX = input.moveZ = 0; input.jump = false;
+  breaking = null; breakProgress = 0;
+  updateCraftResult();
+}
+function closeInventory() {
+  if (heldItem) { inv.add(heldItem.item, heldItem.count); heldItem = null; }
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+    const s = craftGrid[r][c];
+    if (s) { inv.add(s.item, s.count); craftGrid[r][c] = null; }
+  }
+  updateCraftResult();
+  inventoryOpen = false;
+}
+function updateCraftResult() {
+  const grid = craftGrid.map(row => row.map(s => s ? s.item : null));
+  const r = matchRecipe(grid);
+  craftResult = r ? { item: r.result, count: r.count } : null;
+}
+function consumeCrafting() {
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+    const s = craftGrid[r][c];
+    if (s) { s.count--; if (s.count <= 0) craftGrid[r][c] = null; }
+  }
+}
+
+function screenToPanel(sx, sy) {
+  if (!invLayout) return { x: -1, y: -1 };
+  return {
+    x: (sx - invLayout.panelX) / invLayout.scale,
+    y: (sy - invLayout.panelY) / invLayout.scale
+  };
+}
+
+function invSlotAtScreen(sx, sy) {
+  const p = screenToPanel(sx, sy);
+  const lx = p.x, ly = p.y;
+  // Crafting 3x3
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+    const x = 30 + c * INV_SLOT, y = 65 + r * INV_SLOT;
+    if (lx >= x && lx < x + INV_SLOT && ly >= y && ly < y + INV_SLOT)
+      return { type: 'craft', r, c };
+  }
+  // Output
+  if (lx >= 160 && lx < 160 + INV_SLOT && ly >= 80 && ly < 80 + INV_SLOT)
+    return { type: 'output' };
+  // Player inventory 3x9
+  for (let row = 0; row < 3; row++) for (let col = 0; col < 9; col++) {
+    const x = 230 + col * INV_SLOT, y = 65 + row * INV_SLOT;
+    if (lx >= x && lx < x + INV_SLOT && ly >= y && ly < y + INV_SLOT)
+      return { type: 'inv', idx: 9 + row * 9 + col };
+  }
+  // Hotbar
+  for (let col = 0; col < 9; col++) {
+    const x = 230 + col * INV_SLOT, y = 175;
+    if (lx >= x && lx < x + INV_SLOT && ly >= y && ly < y + INV_SLOT)
+      return { type: 'inv', idx: col };
+  }
+  return null;
+}
+
+function handleInventoryTap(sx, sy) {
+  const hit = invSlotAtScreen(sx, sy);
+  if (!hit) return;
+
+  if (hit.type === 'craft') {
+    const slot = craftGrid[hit.r][hit.c];
+    if (heldItem === null) {
+      if (slot) { heldItem = slot; craftGrid[hit.r][hit.c] = null; }
+    } else {
+      if (slot === null) { craftGrid[hit.r][hit.c] = heldItem; heldItem = null; }
+      else if (slot.item === heldItem.item) {
+        const ms = maxStack(slot.item);
+        const space = ms - slot.count;
+        const take = Math.min(space, heldItem.count);
+        slot.count += take; heldItem.count -= take;
+        if (heldItem.count <= 0) heldItem = null;
+      } else {
+        craftGrid[hit.r][hit.c] = heldItem; heldItem = slot;
+      }
+    }
+    updateCraftResult();
+  } else if (hit.type === 'output') {
+    if (!craftResult) return;
+    if (heldItem === null) {
+      heldItem = { item: craftResult.item, count: craftResult.count };
+      consumeCrafting();
+    } else if (heldItem.item === craftResult.item &&
+               heldItem.count + craftResult.count <= maxStack(craftResult.item)) {
+      heldItem.count += craftResult.count;
+      consumeCrafting();
+    }
+    updateCraftResult();
+  } else if (hit.type === 'inv') {
+    const slot = inv.slots[hit.idx];
+    if (heldItem === null) {
+      if (slot) { heldItem = slot; inv.slots[hit.idx] = null; }
+    } else {
+      if (slot === null) { inv.slots[hit.idx] = heldItem; heldItem = null; }
+      else if (slot.item === heldItem.item) {
+        const ms = maxStack(slot.item);
+        const space = ms - slot.count;
+        const take = Math.min(space, heldItem.count);
+        slot.count += take; heldItem.count -= take;
+        if (heldItem.count <= 0) heldItem = null;
+      } else {
+        inv.slots[hit.idx] = heldItem; heldItem = slot;
+      }
+    }
+  }
+}
+
+// ============================ RENDERING ============================
+const SKY_TOP = [100, 170, 220], SKY_BOTTOM = [190, 225, 245];
+
+function shade(c, f) {
+  return [Math.max(0, Math.min(255, Math.floor(c[0]*f))),
+          Math.max(0, Math.min(255, Math.floor(c[1]*f))),
+          Math.max(0, Math.min(255, Math.floor(c[2]*f)))];
+}
+
+function projectY(relH, dPerp, pitch, focal, halfH) {
+  const cosP = Math.cos(pitch), sinP = Math.sin(pitch);
+  const yCam = relH * cosP - dPerp * sinP;
+  const zCam = relH * sinP + dPerp * cosP;
+  if (zCam < 0.1) return null;
+  return halfH - (yCam / zCam) * focal;
+}
+
+function renderWorld() {
+  const halfW = RW / 2, halfH = RH / 2;
+  const focal = halfW / Math.tan((75 * Math.PI / 180) / 2);
+  const pitch = player.pitch, yaw = player.yaw;
+  const eyeY = player.eye_y, camX = player.pos[0], camZ = player.pos[2];
+
+  // Sky gradient
+  const g = wctx.createLinearGradient(0, 0, 0, RH);
+  g.addColorStop(0, `rgb(${SKY_TOP[0]},${SKY_TOP[1]},${SKY_TOP[2]})`);
+  g.addColorStop(1, `rgb(${SKY_BOTTOM[0]},${SKY_BOTTOM[1]},${SKY_BOTTOM[2]})`);
+  wctx.fillStyle = g;
+  wctx.fillRect(0, 0, RW, RH);
+
+  const maxSteps = 16, maxDist = 20;
+  const cosP = Math.cos(pitch), sinP = Math.sin(pitch);
+
+  for (let sx = 0; sx < RW; sx++) {
+    const angle = Math.atan((sx - halfW) / focal);
+    const wa = yaw + angle;
+    const dx = Math.sin(wa), dz = Math.cos(wa);
+    const invCos = focal / Math.sqrt(focal*focal + (sx - halfW)*(sx - halfW));
+
+    let mapX = Math.floor(camX), mapZ = Math.floor(camZ);
+    const INF = 1e30;
+    const ddx = dx !== 0 ? Math.abs(1/dx) : INF;
+    const ddz = dz !== 0 ? Math.abs(1/dz) : INF;
+    let stepX, sxx, stepZ, szz;
+    if (dx < 0) { stepX = -1; sxx = (camX - mapX) * ddx; }
+    else { stepX = 1; sxx = (mapX + 1 - camX) * ddx; }
+    if (dz < 0) { stepZ = -1; szz = (camZ - mapZ) * ddz; }
+    else { stepZ = 1; szz = (mapZ + 1 - camZ) * ddz; }
+
+    const hits = [];
+    for (let i = 0; i < maxSteps; i++) {
+      let d, side, frac;
+      if (sxx < szz) {
+        d = sxx; sxx += ddx; mapX += stepX; side = 0;
+        frac = (camZ + dz * d) - Math.floor(camZ + dz * d);
+      } else {
+        d = szz; szz += ddz; mapZ += stepZ; side = 1;
+        frac = (camX + dx * d) - Math.floor(camX + dx * d);
+      }
+      if (d > maxDist) break;
+      const dp = d * invCos;
+      const col = world.solidColumn(mapX, mapZ);
+      if (!col.length) continue;
+
+      // Group consecutive same-type blocks into runs
+      let runY0 = col[0][0], runY1 = col[0][0], runType = col[0][1];
+      for (let k = 1; k <= col.length; k++) {
+        const cont = k < col.length && col[k][1] === runType && col[k][0] === runY1 + 1;
+        if (!cont) {
+          // emit run [runY0 .. runY1] type runType
+          const st = projectY((runY1 + 1) - eyeY, dp, pitch, focal, halfH);
+          const sb = projectY(runY0 - eyeY, dp, pitch, focal, halfH);
+          if (st !== null && sb !== null) {
+            let y0 = st, y1 = sb;
+            if (y0 > y1) { const t = y0; y0 = y1; y1 = t; }
+            hits.push([dp, runType, y0, y1, side, frac, mapX, mapZ, runY0, runY1]);
+          }
+          if (k < col.length) {
+            runY0 = runY1 = col[k][0]; runType = col[k][1];
+          }
+        } else {
+          runY1 = col[k][0];
+        }
+      }
+    }
+
+    hits.sort((a, b) => b[0] - a[0]);
+    for (const h of hits) {
+      const dp = h[0], block = h[1], st = h[2], sb = h[3], side = h[4],
+            frac = h[5], bx = h[6], bz = h[7];
+      const y0 = Math.max(0, Math.floor(st));
+      const y1 = Math.min(RH - 1, Math.floor(sb));
+      if (y0 > y1) continue;
+
+      if (block === WATER) {
+        wctx.fillStyle = 'rgb(60,120,210)';
+        wctx.fillRect(sx, y0, 1, y1 - y0 + 1);
+        continue;
+      }
+      const sf = side === 0 ? 0.8 : 0.7;
+      const base = BLOCK_COLORS[block] || [255, 0, 255];
+      const u = (Math.floor(frac * 16)) & 15;
+      const noise = ((u * 73 + (side === 0 ? bx : bz) * 37) % 7) - 3;
+      const r = Math.max(0, Math.min(255, Math.floor((base[0] + noise*3) * sf)));
+      const gg = Math.max(0, Math.min(255, Math.floor((base[1] + noise*3) * sf)));
+      const b = Math.max(0, Math.min(255, Math.floor((base[2] + noise*3) * sf)));
+
+      if (block === GRASS && (side === 0 || side === 1) && (y1 - y0) > 3) {
+        const gh = Math.floor((y1 - y0) * 3 / 16);
+        const greenEnd = Math.min(y1, y0 + gh);
+        const gc = shade([95,159,53], sf);
+        wctx.fillStyle = `rgb(${gc[0]},${gc[1]},${gc[2]})`;
+        wctx.fillRect(sx, y0, 1, greenEnd - y0 + 1);
+        if (y1 > greenEnd) {
+          const dc = shade([134,96,67], sf);
+          wctx.fillStyle = `rgb(${dc[0]},${dc[1]},${dc[2]})`;
+          wctx.fillRect(sx, greenEnd + 1, 1, y1 - greenEnd);
+        }
+      } else {
+        wctx.fillStyle = `rgb(${r},${gg},${b})`;
+        wctx.fillRect(sx, y0, 1, y1 - y0 + 1);
+      }
+    }
+  }
+}
+
+function renderSelection() {
+  if (!targetBlock) return;
+  const halfW = W / 2, halfH = H / 2;
+  const focal = halfW / Math.tan((75 * Math.PI / 180) / 2);
+  const [x0, y0, z0] = targetBlock;
+  const corners = [
+    [x0,y0,z0], [x0+1,y0,z0], [x0+1,y0,z0+1], [x0,y0,z0+1],
+    [x0,y0+1,z0], [x0+1,y0+1,z0], [x0+1,y0+1,z0+1], [x0,y0+1,z0+1]
+  ];
+  const proj = [];
+  const cosY = Math.cos(-player.yaw), sinY = Math.sin(-player.yaw);
+  const cosP = Math.cos(-player.pitch), sinP = Math.sin(-player.pitch);
+  for (const [cx, cy, cz] of corners) {
+    const rx = cx - player.pos[0], ry = cy - player.eye_y, rz = cz - player.pos[2];
+    const x1 = rx*cosY - rz*sinY;
+    const z1 = rx*sinY + rz*cosY;
+    const yy = ry*cosP - z1*sinP;
+    const zz = ry*sinP + z1*cosP;
+    if (zz < 0.1) return;
+    proj.push([halfW + (x1/zz)*focal, halfH - (yy/zz)*focal]);
+  }
+  ctx.strokeStyle = 'rgba(0,0,0,0.85)';
+  ctx.lineWidth = 1.5;
+  const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+  ctx.beginPath();
+  for (const [a, b] of edges) {
+    ctx.moveTo(proj[a][0], proj[a][1]);
+    ctx.lineTo(proj[b][0], proj[b][1]);
+  }
+  ctx.stroke();
+}
+
+// ============================ ITEM ICONS ============================
+function drawItemIcon(c, item, x, y, s) {
+  if (item < 100) {
+    const col = BLOCK_COLORS[item] || [255, 0, 255];
+    c.fillStyle = `rgb(${col[0]},${col[1]},${col[2]})`;
+    c.fillRect(x, y, s, s);
+    c.fillStyle = 'rgba(0,0,0,0.12)';
+    const seed = item * 13;
+    for (let i = 0; i < 6; i++) {
+      const px = x + ((seed + i * 37) % 100) / 100 * (s - 3);
+      const py = y + ((seed + i * 71) % 100) / 100 * (s - 3);
+      c.fillRect(px, py, Math.max(1, s*0.08), Math.max(1, s*0.08));
+    }
+    c.strokeStyle = 'rgba(0,0,0,0.35)';
+    c.lineWidth = 1;
+    c.strokeRect(x + 0.5, y + 0.5, s - 1, s - 1);
+    return;
+  }
+  c.save();
+  c.translate(x, y);
+  c.scale(s / 16, s / 16);
+  if (item === ITEM_STICK) {
+    c.fillStyle = '#6e4620'; c.fillRect(7, 2, 2, 12);
+    c.fillStyle = '#4e3010'; c.fillRect(7, 13, 2, 1);
+  } else if (item === ITEM_WOOD_PICKAXE) {
+    c.fillStyle = '#6e4620'; c.fillRect(7, 6, 2, 9);
+    c.fillStyle = '#b48c5a'; c.fillRect(2, 3, 12, 3);
+    c.fillStyle = '#8c6432'; c.fillRect(2, 3, 12, 1);
+    c.fillStyle = '#8c6432'; c.fillRect(2, 3, 1, 3);
+    c.fillStyle = '#8c6432'; c.fillRect(13, 3, 1, 3);
+  } else if (item === ITEM_WOOD_AXE) {
+    c.fillStyle = '#6e4620'; c.fillRect(7, 6, 2, 9);
+    c.fillStyle = '#b48c5a';
+    c.beginPath();
+    c.moveTo(3,2); c.lineTo(13,2); c.lineTo(13,7); c.lineTo(8,7); c.lineTo(8,4); c.lineTo(3,4);
+    c.closePath(); c.fill();
+    c.strokeStyle = '#8c6432'; c.lineWidth = 1; c.stroke();
+  } else if (item === ITEM_WOOD_SHOVEL) {
+    c.fillStyle = '#6e4620'; c.fillRect(7, 6, 2, 9);
+    c.fillStyle = '#b48c5a';
+    c.beginPath();
+    c.moveTo(4,2); c.lineTo(12,2); c.lineTo(13,6); c.lineTo(7,6);
+    c.closePath(); c.fill();
+    c.strokeStyle = '#8c6432'; c.lineWidth = 1; c.stroke();
+  } else if (item === ITEM_WOOD_SWORD) {
+    c.fillStyle = '#6e4620'; c.fillRect(7, 11, 2, 4);
+    c.fillStyle = '#4e3010'; c.fillRect(5, 11, 6, 1);
+    c.fillStyle = '#dcdcdc'; c.fillRect(7, 2, 2, 9);
+    c.fillStyle = '#aaa'; c.fillRect(7, 2, 1, 9);
+    c.beginPath(); c.moveTo(7,2); c.lineTo(9,2); c.lineTo(8,0); c.closePath(); c.fill();
+  }
+  c.restore();
+}
+
+// ============================ HUD ============================
+function drawCircleButton(x, y, r, label, active, color) {
+  ctx.save();
+  ctx.globalAlpha = active ? 0.85 : 0.55;
+  ctx.fillStyle = color || '#2a2a2a';
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  ctx.globalAlpha = active ? 1 : 0.8;
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = '#fff';
+  ctx.font = `bold ${Math.floor(r * 0.9)}px monospace`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, x, y + 1);
+  ctx.restore();
+}
+
+function drawJoystick() {
+  const { joyCX, joyCY, joyR } = layout;
+  ctx.save();
+  ctx.globalAlpha = 0.45;
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(joyCX, joyCY, joyR, 0, Math.PI * 2); ctx.fill();
+  ctx.globalAlpha = 0.55;
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(joyCX, joyCY, joyR, 0, Math.PI * 2); ctx.stroke();
+  let kx = layout.joyKnobX ?? joyCX, ky = layout.joyKnobY ?? joyCY;
+  ctx.globalAlpha = 0.75;
+  ctx.fillStyle = '#333';
+  ctx.beginPath(); ctx.arc(kx, ky, joyR * 0.42, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawHotbar() {
+  const hb = layout.hotbar;
+  const totalW = hb.count * hb.slotSize + (hb.count - 1) * hb.gap;
+  ctx.save();
+  ctx.globalAlpha = 0.55;
+  ctx.fillStyle = '#111';
+  ctx.fillRect(hb.x - 3, hb.y - 3, totalW + 6, hb.slotSize + 6);
+  ctx.globalAlpha = 1;
+
+  for (let i = 0; i < hb.count; i++) {
+    const sx = hb.x + i * (hb.slotSize + hb.gap);
+    const sy = hb.y;
+    const selected = i === inv.selected;
+    ctx.fillStyle = selected ? '#9a9a9a' : '#444';
+    ctx.fillRect(sx, sy, hb.slotSize, hb.slotSize);
+    ctx.strokeStyle = selected ? '#fff' : '#222';
+    ctx.lineWidth = selected ? 2 : 1;
+    ctx.strokeRect(sx + 0.5, sy + 0.5, hb.slotSize - 1, hb.slotSize - 1);
+
+    const slot = inv.slots[i];
+    if (slot) {
+      drawItemIcon(ctx, slot.item, sx + 4, sy + 4, hb.slotSize - 8);
+      if (slot.count > 1) {
+        ctx.fillStyle = '#fff';
+        ctx.font = `bold ${Math.max(10, Math.floor(hb.slotSize * 0.32))}px monospace`;
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'bottom';
+        ctx.strokeStyle = '#000';
+        ctx.lineWidth = 3;
+        ctx.strokeText(slot.count, sx + hb.slotSize - 2, sy + hb.slotSize - 1);
+        ctx.fillText(slot.count, sx + hb.slotSize - 2, sy + hb.slotSize - 1);
+      }
+    }
+  }
+  ctx.restore();
+
+  // Selected item name
+  const item = inv.selectedItem();
+  if (item) {
+    const name = ITEM_NAMES[item] || BLOCK_NAMES[item] || '';
+    if (name) {
+      ctx.save();
+      ctx.font = 'bold 14px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillText(name, W / 2 + 1, hb.y - 8 + 1);
+      ctx.fillStyle = '#fff';
+      ctx.fillText(name, W / 2, hb.y - 8);
+      ctx.restore();
+    }
+  }
+}
+
+function drawCrosshair() {
+  const cx = W / 2, cy = H / 2;
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(cx - 9, cy); ctx.lineTo(cx - 3, cy);
+  ctx.moveTo(cx + 3, cy); ctx.lineTo(cx + 9, cy);
+  ctx.moveTo(cx, cy - 9); ctx.lineTo(cx, cy - 3);
+  ctx.moveTo(cx, cy + 3); ctx.lineTo(cx, cy + 9);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawHand() {
+  const bx0 = W - 110, by0 = H - 200;
+  let bx = bx0, by = by0;
+  if (player.is_walking) {
+    bx += Math.sin(player.walk_time) * 6;
+    by += Math.abs(Math.cos(player.walk_time)) * 6;
+  }
+  if (breakProgress > 0) {
+    const phase = (breakProgress * 3) % 1.0;
+    bx -= Math.sin(phase * Math.PI) * 26;
+    by += Math.cos(phase * Math.PI) * 16;
+  }
+  const aw = 70, ah = 140;
+  ctx.save();
+  ctx.fillStyle = '#d7af87';
+  ctx.fillRect(bx, by, aw, ah);
+  ctx.strokeStyle = '#a0785a';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(bx, by, aw, ah);
+  ctx.fillStyle = '#ebc39f';
+  ctx.fillRect(bx + 5, by + 5, aw - 10, 32);
+  ctx.fillStyle = '#37559b';
+  ctx.fillRect(bx, by + ah - 42, aw, 42);
+  ctx.strokeStyle = '#1e3773';
+  ctx.strokeRect(bx, by + ah - 42, aw, 42);
+  const item = inv.selectedItem();
+  if (item) drawItemIcon(ctx, item, bx - 16, by + 14, 56);
+  ctx.restore();
+}
+
+function drawBreakProgress() {
+  if (breakProgress <= 0) return;
+  const cx = W / 2, cy = H / 2;
+  ctx.save();
+  ctx.globalAlpha = 0.35;
+  ctx.fillStyle = '#000';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 22, -Math.PI/2, -Math.PI/2 + breakProgress * Math.PI * 2);
+  ctx.lineTo(cx, cy);
+  ctx.closePath();
+  ctx.fill();
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 22, -Math.PI/2, -Math.PI/2 + breakProgress * Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+// ============================ INVENTORY RENDER ============================
+function drawInventoryUI() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.65)';
+  ctx.fillRect(0, 0, W, H);
+
+  const panelW = Math.min(W - 20, INV_PANEL_W);
+  const panelH = Math.min(H - 20, INV_PANEL_H);
+  const panelX = (W - panelW) / 2;
+  const panelY = (H - panelH) / 2;
+  const scale = Math.min(panelW / INV_PANEL_W, panelH / INV_PANEL_H);
+  invLayout = { panelX, panelY, scale };
+
+  ctx.translate(panelX, panelY);
+  ctx.scale(scale, scale);
+
+  // Background
+  ctx.fillStyle = '#787878';
+  ctx.fillRect(0, 0, INV_PANEL_W, INV_PANEL_H);
+  ctx.strokeStyle = '#1e1e1e';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(1.5, 1.5, INV_PANEL_W - 3, INV_PANEL_H - 3);
+  ctx.strokeStyle = '#9a9a9a';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(4.5, 4.5, INV_PANEL_W - 9, INV_PANEL_H - 9);
+
+  // Title
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 18px monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('Инвентарь', INV_PANEL_W / 2, 22);
+
+  // Labels
+  ctx.textAlign = 'left';
+  ctx.font = 'bold 12px monospace';
+  ctx.fillText('Крафт (3x3)', 30, 48);
+  ctx.fillText('Инвентарь', 230, 48);
+
+  // Crafting grid
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+    const x = 30 + c * INV_SLOT, y = 65 + r * INV_SLOT;
+    drawSlot(x, y, INV_SLOT, craftGrid[r][c], false);
+  }
+  // Arrow
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.moveTo(128, 110);
+  ctx.lineTo(152, 98);
+  ctx.lineTo(152, 122);
+  ctx.closePath();
+  ctx.fill();
+  // Output slot
+  drawSlot(160, 80, INV_SLOT, craftResult, false);
+
+  // Player inventory 3x9
+  for (let row = 0; row < 3; row++) for (let col = 0; col < 9; col++) {
+    const x = 230 + col * INV_SLOT, y = 65 + row * INV_SLOT;
+    drawSlot(x, y, INV_SLOT, inv.slots[9 + row * 9 + col], false);
+  }
+  // Hotbar
+  for (let col = 0; col < 9; col++) {
+    const x = 230 + col * INV_SLOT, y = 175;
+    drawSlot(x, y, INV_SLOT, inv.slots[col], col === inv.selected);
+  }
+
+  // Hints
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#e5e5e5';
+  ctx.font = '11px monospace';
+  ctx.fillText('Нажмите на слот, чтобы взять / положить предмет', INV_PANEL_W / 2, 250);
+  ctx.fillText('Нажмите на результат крафта, чтобы создать предмет', INV_PANEL_W / 2, 268);
+  ctx.fillText('Закройте инвентарь кнопкой X, чтобы вернуться в игру', INV_PANEL_W / 2, 286);
+
+  // Close button
+  const closeX = INV_PANEL_W - 26, closeY = 26;
+  ctx.fillStyle = '#c33';
+  ctx.beginPath(); ctx.arc(closeX, closeY, 14, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(closeX, closeY, 14, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 18px monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('×', closeX, closeY + 1);
+
+  ctx.restore();
+
+  // Close button screen coords for hit testing
+  invCloseBtn = {
+    x: panelX + (INV_PANEL_W - 26) * scale,
+    y: panelY + 26 * scale,
+    r: 14 * scale
+  };
+
+  // Held item follows pointer
+  if (heldItem) {
+    drawItemIcon(ctx, heldItem.item, pointerX - 20, pointerY - 20, 40);
+    if (heldItem.count > 1) {
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 13px monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'bottom';
+      ctx.strokeStyle = '#000';
+      ctx.lineWidth = 3;
+      ctx.strokeText(heldItem.count, pointerX + 20, pointerY + 20);
+      ctx.fillText(heldItem.count, pointerX + 20, pointerY + 20);
+    }
+  }
+}
+
+function drawSlot(x, y, size, slot, selected) {
+  ctx.fillStyle = selected ? '#aaa' : '#555';
+  ctx.fillRect(x, y, size, size);
+  ctx.strokeStyle = selected ? '#fff' : '#222';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x + 0.5, y + 0.5, size - 1, size - 1);
+  if (slot) {
+    drawItemIcon(ctx, slot.item, x + 4, y + 4, size - 8);
+    if (slot.count > 1) {
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 11px monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'bottom';
+      ctx.strokeStyle = '#000';
+      ctx.lineWidth = 3;
+      ctx.strokeText(slot.count, x + size - 2, y + size - 1);
+      ctx.fillText(slot.count, x + size - 2, y + size - 1);
+    }
+  }
+}
+
+// ============================ GAME UPDATE ============================
+function updateGame(dt) {
+  // Player movement
+  player.update(dt, world, input);
+
+  // Target block
+  const eye = [player.pos[0], player.eye_y, player.pos[2]];
+  const dir = player.forward();
+  targetBlock = null;
+  const hit = pickBlock(eye, dir, world, 5.0);
+  if (hit) targetBlock = hit.blockPos;
+
+  // Mining
+  if (mineActive && hit) {
+    const bp = hit.blockPos;
+    if (!breaking || breaking[0] !== bp[0] || breaking[1] !== bp[1] || breaking[2] !== bp[2]) {
+      breaking = bp; breakProgress = 0;
+    }
+    const block = world.getBlock(bp[0], bp[1], bp[2]);
+    const tool = inv.selectedItem();
+    const bt = breakTimeFor(block, tool);
+    breakProgress += dt / bt;
+    if (breakProgress >= 1.0) {
+      const drop = DROPS[block];
+      if (drop !== null && drop !== undefined) inv.add(drop, 1);
+      world.setBlock(bp[0], bp[1], bp[2], AIR);
+      breaking = null; breakProgress = 0;
+    }
+  } else {
+    breaking = null; breakProgress = 0;
+  }
+
+  // Placing
+  if (placeCd > 0) placeCd -= dt;
+  if (placeActive && placeCd <= 0 && hit) {
+    const item = inv.selectedItem();
+    if (item !== null && SOLID.has(item)) {
+      const adj = hit.adjacent;
+      if (!player._playerBlocks(adj)) {
+        world.setBlock(adj[0], adj[1], adj[2], item);
+        inv.remove(item, 1);
+        placeCd = 0.22;
+      }
+    }
+  }
+}
+
+// ============================ MAIN LOOP ============================
+let lastTime = performance.now();
+let fpsAccum = 0, fpsFrames = 0, fpsValue = 0;
+
+function loop(now) {
+  const dt = Math.min((now - lastTime) / 1000, 0.05);
+  lastTime = now;
+  fpsAccum += dt; fpsFrames++;
+  if (fpsAccum >= 0.5) { fpsValue = Math.round(fpsFrames / fpsAccum); fpsAccum = 0; fpsFrames = 0; }
+
+  if (!inventoryOpen) updateGame(dt);
+
+  // Render world to low-res buffer
+  renderWorld();
+
+  // Blit to main canvas
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(worldCanvas, 0, 0, RW, RH, 0, 0, W, H);
+
+  // Selection
+  if (!inventoryOpen) renderSelection();
+
+  // HUD
+  if (!inventoryOpen) {
+    drawCrosshair();
+    drawHand();
+    drawBreakProgress();
+    drawHotbar();
+    drawJoystick();
+    drawCircleButton(layout.btnJump.x, layout.btnJump.y, layout.btnJump.r,
+                     layout.btnJump.label, input.jump, '#2b4d8c');
+    drawCircleButton(layout.btnMine.x, layout.btnMine.y, layout.btnMine.r,
+                     layout.btnMine.label, mineActive, '#7a3b1e');
+    drawCircleButton(layout.btnPlace.x, layout.btnPlace.y, layout.btnPlace.r,
+                     layout.btnPlace.label, placeActive, '#2b6b3b');
+    drawCircleButton(layout.btnInv.x, layout.btnInv.y, layout.btnInv.r,
+                     layout.btnInv.label, false, '#444');
+    // FPS
+    ctx.save();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 12px monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.strokeStyle = '#000'; ctx.lineWidth = 3;
+    ctx.strokeText('FPS: ' + fpsValue, 8, 8);
+    ctx.fillText('FPS: ' + fpsValue, 8, 8);
+    ctx.restore();
+  } else {
+    drawInventoryUI();
+  }
+
+  requestAnimationFrame(loop);
+}
+
+// ============================ INIT ============================
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
